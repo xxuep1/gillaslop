@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GillaSlop</title>
+<style>
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#000; }
+  canvas { display:block; width:100%; height:100%; outline:none; }
+  #load { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+          gap:16px; padding:24px; background:#000; color:#fff; font:16px system-ui, sans-serif; text-align:center; }
+  #track { width:min(320px, 80vw); height:6px; background:#333; }
+  #bar { width:0; height:100%; background:#fff; }
+  #status { white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<canvas id="unity-canvas" tabindex="0"></canvas>
+<div id="load">
+  <div id="track"><div id="bar"></div></div>
+  <div id="status">Starting</div>
+</div>
+
+<script>
+const ROOT = "https://raw.githubusercontent.com/xxuep1/gillaslop/main/";
+const BUILD = ROOT + "Build/gillaslop.";
+const DECODER = "https://raw.githubusercontent.com/google/brotli/v1.2.0/js/decode.js";
+
+const canvas = document.getElementById("unity-canvas");
+const bar = document.getElementById("bar");
+const statusEl = document.getElementById("status");
+const load = document.getElementById("load");
+
+const setBar = p => bar.style.width = (p * 100).toFixed(1) + "%";
+const fail = err => { statusEl.textContent = "Could not load the game.\n" + (err.message || err); };
+
+async function get(url, onBytes) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(res.status + " for " + url);
+  const reader = res.body.getReader();
+  const chunks = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    if (onBytes) onBytes(value.length);
+  }
+  return new Blob(chunks);
+}
+
+// raw.githubusercontent.com sends no Content-Encoding header, so the page unpacks .br itself.
+let workerUrl;
+async function makeWorker() {
+  let native = false;
+  try { new DecompressionStream("brotli"); native = true; } catch (e) {}
+
+  let code;
+  if (native) {
+    code = `onmessage = async e => {
+      try {
+        const s = e.data.stream().pipeThrough(new DecompressionStream("brotli"));
+        postMessage({ ok: await new Response(s).blob() });
+      } catch (err) { postMessage({ error: String(err) }); }
+    };`;
+  } else {
+    const src = await (await get(DECODER)).text();
+    code = src.replace(/^export /gm, "") + `
+    onmessage = async e => {
+      try {
+        const out = BrotliDecode(new Int8Array(await e.data.arrayBuffer()));
+        postMessage({ ok: new Blob([out]) });
+      } catch (err) { postMessage({ error: String(err) }); }
+    };`;
+  }
+  workerUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+}
+
+function unpack(blob, type) {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(workerUrl);
+    w.onmessage = e => {
+      w.terminate();
+      if (e.data.error) reject(new Error(e.data.error));
+      else resolve(URL.createObjectURL(new Blob([e.data.ok], { type })));
+    };
+    w.onerror = e => { w.terminate(); reject(new Error(e.message)); };
+    w.postMessage(blob);
+  });
+}
+
+function addScript(url) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = url;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error("Loader script failed to run"));
+    document.body.appendChild(s);
+  });
+}
+
+async function start() {
+  const TOTAL = 21646018; // bytes of the three .br files, for the progress bar
+  let got = 0;
+  const count = n => {
+    got += n;
+    setBar(Math.min(got / TOTAL, 1) * 0.6);
+    statusEl.textContent = "Downloading " + (got / 1048576).toFixed(1) + " MB";
+  };
+
+  const [loader, data, framework, wasm] = await Promise.all([
+    get(BUILD + "loader.js"),
+    get(BUILD + "data.br", count),
+    get(BUILD + "framework.js.br", count),
+    get(BUILD + "wasm.br", count)
+  ]);
+
+  statusEl.textContent = "Unpacking";
+  await makeWorker();
+  const dataUrl = await unpack(data, "application/octet-stream");
+  setBar(0.7);
+  const frameworkUrl = await unpack(framework, "text/javascript");
+  const codeUrl = await unpack(wasm, "application/wasm");
+  setBar(0.8);
+
+  await addScript(URL.createObjectURL(new Blob([loader], { type: "text/javascript" })));
+
+  statusEl.textContent = "Starting the game";
+  const game = await createUnityInstance(canvas, {
+    dataUrl, frameworkUrl, codeUrl,
+    streamingAssetsUrl: ROOT + "StreamingAssets",
+    companyName: "xxuep1",
+    productName: "gillaslop",
+    productVersion: "1.0",
+    cacheControl: () => "no-store"
+  }, p => setBar(0.8 + p * 0.2));
+
+  window.unityGame = game;
+  load.remove();
+  canvas.focus();
+}
+
+canvas.addEventListener("pointerdown", () => canvas.focus());
+start().catch(fail);
+</script>
+</body>
+</html>
